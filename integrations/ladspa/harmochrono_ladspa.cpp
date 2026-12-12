@@ -14,9 +14,13 @@
 // hopelessly behind resets the model and restarts from the newest frame.
 //
 // Environment (read once per instance):
-//   HARMOCHRONO_MODEL          .onnx path (default: HC_DEFAULT_MODEL, baked in by the build)
-//   HARMOCHRONO_THREADS        ONNX Runtime intra-op threads (default 2)
-//   HARMOCHRONO_STATS=1        print inference timing and late-frame counts on unload
+//   HARMOCHRONO_MODEL    .onnx path (default: HC_DEFAULT_MODEL, baked in by the build)
+//   HARMOCHRONO_THREADS  ONNX Runtime intra-op threads (default 2)
+//   HARMOCHRONO_STATS=1  print inference timing and late-frame counts on unload
+//   HARMOCHRONO_RT       SCHED_FIFO priority for the worker and the ONNX pool
+//                        (default 10, below PipeWire's 88 data-loop; 0 = SCHED_OTHER)
+//   HARMOCHRONO_CPUS     CPU list to pin to ("0-7"), or "any" (default: the P-cores
+//                        from /sys/devices/cpu_core/cpus, empty on a non-hybrid CPU)
 //
 // Controls:
 //   Suppression Level  0..100 % wet mix of the denoising delta (default 100)
@@ -53,6 +57,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <string>
 #include <thread>
@@ -62,7 +67,56 @@
 #define HC_DEFAULT_MODEL ""
 #endif
 
+// One 10 ms step needs ~18 ms of core time on two threads, so on a loaded
+// machine the denoiser must not share a core the way ordinary work does. The
+// audio host already grants those privileges (PipeWire's PAM limits: rtprio 95,
+// nice -11), so the worker and the ONNX Runtime pool run SCHED_FIFO just below
+// the audio data-loop (priority 88) and stay on the fast cores of a hybrid CPU.
+// ONNX Runtime creates its pool inside load(), from a thread carrying this
+// placement, because new threads inherit policy and affinity.
+
 namespace {
+
+cpu_set_t p_cores() {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    const char* env = std::getenv("HARMOCHRONO_CPUS");
+    std::string buf;
+    if (!env || !*env) {
+        if (FILE* f = std::fopen("/sys/devices/cpu_core/cpus", "r")) {
+            char tmp[128] = {};
+            if (std::fgets(tmp, sizeof tmp, f)) buf = tmp;
+            std::fclose(f);
+        }
+        env = buf.c_str();
+    }
+    if (std::strcmp(env, "any") == 0) return set;
+    for (const char* p = env; *p;) {  // "0-7" or "0-3,8"
+        char* end = nullptr;
+        const long lo = std::strtol(p, &end, 10);
+        long hi = lo;
+        if (*end == '-') hi = std::strtol(end + 1, &end, 10);
+        for (long c = lo; c <= hi && c < CPU_SETSIZE; ++c) CPU_SET(c, &set);
+        if (*end != ',') break;
+        p = end + 1;
+    }
+    return set;
+}
+
+// Placement for a thread that runs model work: P-cores, then SCHED_FIFO below
+// the audio loop. Falls back to the inherited (PipeWire: nice -11) class when
+// the process has no RT budget, e.g. outside an @audio session.
+void apply_sched() {
+    static const cpu_set_t set = p_cores();
+    if (CPU_COUNT(&set) > 0) pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+    int prio = 10;
+    if (const char* r = std::getenv("HARMOCHRONO_RT")) prio = std::atoi(r);
+    sched_param sp{};
+    sp.sched_priority = prio;
+    if (prio > 0 && pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) == 0) return;
+    sp.sched_priority = 0;
+    pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp);
+}
 
 constexpr int kNfft = 2048;
 constexpr int kHop = 480;
@@ -173,7 +227,16 @@ class Model {
             // Always-on mic filter: idle pool threads must sleep, not spin a core
             // each (spinning also measured slower here).
             so.AddConfigEntry("session.intra_op.allow_spinning", "0");
-            sess_ = std::make_unique<Ort::Session>(env_, path, so);
+            std::exception_ptr err;
+            std::thread([&] {
+                try {
+                    apply_sched();  // the pool inherits this thread's placement
+                    sess_ = std::make_unique<Ort::Session>(env_, path, so);
+                } catch (...) {
+                    err = std::current_exception();
+                }
+            }).join();
+            if (err) std::rethrow_exception(err);
             if (!bind()) return false;
         } catch (const Ort::Exception& e) {
             std::fprintf(stderr, "harmochrono: cannot load '%s': %s (pass-through)\n", path, e.what());
@@ -577,11 +640,7 @@ class Isolator {
 
     void work() {
         pthread_setname_np(pthread_self(), "harmochrono");
-        // activate() may run on the host's realtime thread, whose SCHED_FIFO a new
-        // thread inherits; ~9 ms of compute per 10 ms must not run at RT priority.
-        // The nice value (PipeWire's -11) is kept.
-        const sched_param normal{};
-        pthread_setschedparam(pthread_self(), SCHED_OTHER, &normal);
+        apply_sched();
         float c[kHop];
         int64_t k = 0;
         while (true) {
