@@ -21,9 +21,10 @@
 // Controls:
 //   Suppression Level  0..100 % wet mix of the denoising delta (default 100)
 //   Buffer Frames      10 ms frames of jitter buffer, 1..48, read when processing
-//                      starts; 0 = auto: two host blocks rounded up to frames,
-//                      growing (once per larger block size, a short repeat of
-//                      audio) if the host later sends bigger blocks
+//                      starts; 0 = auto: one host block rounded up to frames
+//                      plus two frames of jitter margin, growing (once per
+//                      larger block size, a short repeat of audio) if the host
+//                      later sends bigger blocks
 //   latency (output)   total delay in samples, 0 in pass-through
 //
 // Anything wrong (model missing, block-mode graph, rate != 48 kHz) turns the
@@ -32,7 +33,8 @@
 //
 // Latency: 2528 samples algorithmic (32.67 ms causal pad + 2 lookahead frames)
 // plus 480 * (1 + buffer frames) of framing and jitter buffer; reported on the
-// "latency" output port. With 1024-sample blocks and auto buffer: 5888 (122.7 ms).
+// "latency" output port. With 1024-sample blocks and auto buffer: 5408 (112.7 ms);
+// with the 8192-sample blocks of a high-stability profile: 12608 (262.7 ms).
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -517,8 +519,10 @@ class Isolator {
         int buffer = buffer_.load(std::memory_order_relaxed);
         const int asked = buffer_frames ? std::clamp(static_cast<int>(*buffer_frames), 0, kMaxBuffer) : 0;
         // A block delivers its frames in one burst; the burst's last frame must
-        // also wait for the ones ahead of it, so auto allows two blocks of frames.
-        const int want = asked ? asked : std::clamp(2 * static_cast<int>((n + kHop - 1) / kHop), 1, kMaxBuffer);
+        // also wait for the ones ahead of it: one host block of frames plus two
+        // frames of jitter margin (two whole blocks doubled the latency of a
+        // high-stability 8192-sample graph for no benefit).
+        const int want = asked ? asked : std::clamp(static_cast<int>((n + kHop - 1) / kHop) + 2, 1, kMaxBuffer);
         if (buffer == 0 || (asked == 0 && want > buffer)) {
             buffer = want;
             buffer_.store(buffer, std::memory_order_relaxed);
