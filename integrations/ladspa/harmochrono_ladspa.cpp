@@ -21,6 +21,21 @@
 //                        (default 10, below PipeWire's 88 data-loop; 0 = SCHED_OTHER)
 //   HARMOCHRONO_CPUS     CPU list to pin to ("0-7"), or "any" (default: the P-cores
 //                        from /sys/devices/cpu_core/cpus, empty on a non-hybrid CPU)
+//   HARMOCHRONO_GATE            0 disables the silence gate below (default on)
+//   HARMOCHRONO_GATE_DBFS       dBFS floor below which the model's delta is
+//                               faded to 0 (default -38)
+//   HARMOCHRONO_GATE_RANGE      dB above the floor where the gate is fully
+//                               open (default 8)
+//   HARMOCHRONO_GATE_ATTACK_MS  gate open time constant (default 20)
+//   HARMOCHRONO_GATE_RELEASE_MS gate close time constant (default 150)
+//
+// Measured on a real mic: fed room-noise-floor input (well below any speech),
+// the model does not output near-silence but a near-constant ~108 Hz tone 22 dB
+// louder than the true floor, while genuinely suppressing the floor itself - a
+// hallucination, not a leftover. The model still runs every frame so its
+// attention/SSM state tracks the stream with no cold start when speech
+// resumes; only its delta's contribution to the output is faded by the input
+// frame's own energy, so near-silence plays the dry floor instead of the tone.
 //
 // Controls:
 //   Suppression Level  0..100 % wet mix of the denoising delta (default 100)
@@ -532,6 +547,55 @@ class Model {
     std::vector<double> step_ms_;
 };
 
+// Fades the model's own delta out below a dBFS floor and back in above it,
+// worker-thread only. Fast attack (speech returning must not get clipped),
+// slow release (a rising hallucination must not reopen the gate it caused).
+class NoiseGate {
+  public:
+    NoiseGate() {
+        auto envf = [](const char* name, float def) {
+            const char* v = std::getenv(name);
+            return v && *v ? std::strtof(v, nullptr) : def;
+        };
+        disabled_ = [] {
+            const char* v = std::getenv("HARMOCHRONO_GATE");
+            return v && std::atoi(v) == 0;
+        }();
+        floor_db_ = envf("HARMOCHRONO_GATE_DBFS", -38.f);
+        range_db_ = std::max(1.f, envf("HARMOCHRONO_GATE_RANGE", 8.f));
+        const float attack_ms = std::max(1.f, envf("HARMOCHRONO_GATE_ATTACK_MS", 20.f));
+        const float release_ms = std::max(1.f, envf("HARMOCHRONO_GATE_RELEASE_MS", 150.f));
+        attack_coef_ = std::exp(-10.f / attack_ms);    // per kHop (10 ms) frame
+        release_coef_ = std::exp(-10.f / release_ms);
+    }
+
+    void reset() { gate_ = 0.f; }
+
+    // Gate value as of the end of the last update() (the start point for this
+    // frame's per-sample ramp, so two consecutive frames join with no step).
+    float value() const { return gate_; }
+
+    // frame: the kHop raw (dry) samples the model just stepped on. Returns the
+    // smoothed 0..1 gate to apply to that same frame's delta.
+    float update(const float* frame) {
+        if (disabled_) return gate_ = 1.f;
+        double sum = 0.0;
+        for (int i = 0; i < kHop; ++i) sum += static_cast<double>(frame[i]) * frame[i];
+        const auto rms = static_cast<float>(std::sqrt(sum / kHop));
+        const float db = 20.f * std::log10(rms + 1e-9f);
+        float target = std::clamp((db - floor_db_) / range_db_, 0.f, 1.f);
+        target = target * target * (3.f - 2.f * target);  // smoothstep knee
+        const float coef = target > gate_ ? attack_coef_ : release_coef_;
+        gate_ = target + (gate_ - target) * coef;
+        return gate_;
+    }
+
+  private:
+    bool disabled_ = false;
+    float floor_db_ = 0.f, range_db_ = 1.f, attack_coef_ = 0.f, release_coef_ = 0.f;
+    float gate_ = 0.f;
+};
+
 // Audio-thread side plus the worker that drives Model. Single producer (run)
 // and single consumer (worker) per ring; run() never blocks or allocates.
 class Isolator {
@@ -559,6 +623,7 @@ class Isolator {
     void start() {
         stop();
         model.reset();
+        gate_.reset();
         std::fill(std::begin(dry_), std::end(dry_), 0.f);
         for (auto& t : tag_) t.store(-1, std::memory_order_relaxed);
         in_written_.store(0, std::memory_order_relaxed);
@@ -665,6 +730,10 @@ class Isolator {
                     failed_.store(true, std::memory_order_relaxed);
                     return;
                 }
+                const float g0 = gate_.value();
+                const float g1 = gate_.update(c);  // c is this frame's dry input
+                for (int i = 0; i < kHop; ++i)
+                    out_[s][i] *= g0 + (g1 - g0) * (static_cast<float>(i + 1) / kHop);
                 tag_[s].store(k, std::memory_order_release);
                 ++k;
             }
@@ -672,6 +741,7 @@ class Isolator {
     }
 
     std::atomic<int> buffer_{0};  // 0 until the first process() of an activation
+    NoiseGate gate_;  // worker-thread only, no synchronization needed
     std::thread worker_;
     sem_t sem_;
     std::atomic<bool> quit_{false}, failed_{false};
